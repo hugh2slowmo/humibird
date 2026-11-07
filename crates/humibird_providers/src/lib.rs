@@ -7,12 +7,14 @@
 //! the agent core never sees provider deltas.
 
 mod anthropic;
+mod embeddings;
 mod errors;
 mod openai_compatible;
 mod presets;
 mod streaming;
 
 pub use anthropic::Anthropic;
+pub use embeddings::{EmbeddingProvider, EmbeddingPurpose, OpenAiEmbeddings};
 pub use errors::{ContextExceeded, context_exceeded};
 pub use openai_compatible::OpenAiCompatible;
 pub use presets::{
