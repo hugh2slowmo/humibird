@@ -6,7 +6,9 @@
 mod config;
 mod mcp;
 
-pub use config::{Config, Effort, ProviderConfig, ProviderOverride, Theme, ThinkingConfig};
+pub use config::{
+    Config, Effort, EmbeddingConfig, ProviderConfig, ProviderOverride, Theme, ThinkingConfig,
+};
 pub use mcp::{McpConfig, McpServer, McpTransport};
 
 use std::collections::HashMap;

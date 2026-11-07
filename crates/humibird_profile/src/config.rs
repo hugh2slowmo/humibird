@@ -90,6 +90,31 @@ pub struct Config {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderOverride>,
     pub thinking: ThinkingConfig,
+    /// Independent of the chat provider. Absent until explicitly configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingConfig>,
+}
+
+/// OpenAI-compatible embeddings. Credentials stay in the profile's `.env`;
+/// only their variable name belongs in this file. Prefixes are model-specific.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EmbeddingConfig {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_env: Option<String>,
+    #[serde(default)]
+    pub document_prefix: String,
+    #[serde(default)]
+    pub query_prefix: String,
+    /// Conservative byte budget for document chunks, not a tokenizer count.
+    /// Must be selected to fit the model's input limit including its prefix.
+    #[serde(default = "default_embedding_chunk_bytes")]
+    pub chunk_bytes: usize,
+}
+
+fn default_embedding_chunk_bytes() -> usize {
+    2048
 }
 
 /// What a profile says about one provider: where it is, what key it wants, how
@@ -187,6 +212,31 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embeddings_are_optional_and_independent_of_the_chat_provider() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(config.embedding.is_none());
+        let config: Config = toml::from_str(
+            "[embedding]\nbase_url = 'http://localhost:11434/v1'\nmodel = 'chosen-model'\nkey_env = 'EMBEDDING_KEY'\ndocument_prefix = 'passage: '\nquery_prefix = 'query: '\n"
+        ).unwrap();
+        assert_eq!(config.provider.id, "deepseek");
+        let embedding = config.embedding.as_ref().unwrap();
+        assert_eq!(embedding.chunk_bytes, 2048);
+        assert_eq!(embedding.model, "chosen-model");
+        assert_eq!(embedding.document_prefix, "passage: ");
+        assert_eq!(embedding.query_prefix, "query: ");
+        let serialized = toml::to_string(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&serialized).unwrap(), config);
+        assert!(
+            !toml::to_string(&Config::default())
+                .unwrap()
+                .contains("embedding")
+        );
+        assert!(
+            toml::from_str::<Config>("[embedding]\nbase_url = 'http://localhost/v1'\n").is_err()
+        );
+    }
 
     fn profile_with_config(contents: &str) -> (tempfile::TempDir, Profile) {
         let directory = tempfile::tempdir().expect("temp dir");
