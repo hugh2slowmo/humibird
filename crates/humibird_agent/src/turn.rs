@@ -15,11 +15,16 @@ use futures::StreamExt as _;
 use futures::channel::oneshot;
 use futures::future::{Either, LocalBoxFuture};
 use humibird_providers::ToolCall;
-use humibird_providers::{Message, Provider, Request, StreamEvent, Usage, context_exceeded};
+use humibird_providers::{
+    Message, Provider, Request, Role, StopReason, StreamEvent, Usage, context_exceeded,
+};
 use humibird_store::{Store, ToolCallRecord, ToolCallStatus};
 use humibird_tools::{DELEGATION_CANCELLED, Delegation, Question, Tool};
 
+use crate::history::{AUTO_COMPACT_AT, summary_message};
 use crate::{Answer, Decision, StepState, ToolStep};
+
+const TURN_COMPACTION_PROMPT: &str = "Summarize the work so far so you can continue the current task. +Keep the user's requirements, decisions, tool findings, file paths, completed actions, and remaining work. +Use at most 300 words. Return only the summary.";
 
 /// How many tool rounds one turn may take before it is stopped.
 pub const MAX_TOOL_ROUNDS: usize = 128;
@@ -152,6 +157,7 @@ pub struct TurnRun {
     /// "always" during the turn is remembered here, for the rest of it.
     approved: HashSet<String>,
     pub(crate) request: Request,
+    context_limit: Option<u32>,
     /// Where the turn records what it did, when the conversation has a store. The
     /// turn writes; the window only reads.
     session: Option<SessionWrites>,
@@ -173,6 +179,7 @@ impl TurnRun {
         approved: HashSet<String>,
         request: Request,
         session: Option<SessionWrites>,
+        context_limit: Option<u32>,
     ) -> Self {
         Self {
             provider,
@@ -180,6 +187,7 @@ impl TurnRun {
             approved,
             request,
             session,
+            context_limit,
         }
     }
 
@@ -210,8 +218,11 @@ impl TurnRun {
         let mut usage = None;
         let mut calls = Vec::new();
         let mut steps = 0;
+        let mut round = 0;
+        let mut latest_batch = None;
+        let mut compacted = false;
 
-        for round in 0..MAX_TOOL_ROUNDS {
+        'rounds: while round < MAX_TOOL_ROUNDS {
             let mut round_request = self.request.clone();
             round_request.messages = conversation.clone();
             let mut asked = Vec::new();
@@ -223,6 +234,8 @@ impl TurnRun {
             let mut stream = self.provider.stream(round_request);
 
             let mut finished = false;
+            let mut published = false;
+            let mut round_usage = None;
             loop {
                 // A stalled connection must become an error, not a turn that waits
                 // forever with nothing on screen.
@@ -250,14 +263,16 @@ impl TurnRun {
 
                 match event {
                     Ok(StreamEvent::Text(delta)) => {
+                        published = true;
                         reply.push_str(&delta);
                         host.event(AgentEvent::Text(delta));
                     }
                     Ok(StreamEvent::Reasoning(delta)) => {
+                        published = true;
                         host.event(AgentEvent::Thinking(delta));
                     }
                     Ok(StreamEvent::ToolCall(call)) => asked.push(call),
-                    Ok(StreamEvent::Usage(reported)) => usage = Some(reported),
+                    Ok(StreamEvent::Usage(reported)) => round_usage = Some(reported),
                     Ok(StreamEvent::Finished { .. }) => {
                         finished = true;
                         break;
@@ -270,6 +285,22 @@ impl TurnRun {
                             log::warn!(
                                 "the request did not fit the model's context window: {error:#}"
                             );
+                            if !compacted && !published {
+                                drop(stream);
+                                match self
+                                    .compact(&mut conversation, &mut latest_batch, background)
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        compacted = true;
+                                        continue 'rounds;
+                                    }
+                                    Ok(false) => {}
+                                    Err(reason) => {
+                                        log::warn!("could not compact the turn: {reason}")
+                                    }
+                                }
+                            }
                         }
                         return TurnOutcome::Failed {
                             message: error.to_string(),
@@ -279,9 +310,11 @@ impl TurnRun {
                 }
             }
 
+            drop(stream);
             if !finished {
                 return TurnOutcome::failed("the reply ended before it finished");
             }
+            usage = round_usage.or(usage);
             if asked.is_empty() {
                 return TurnOutcome::Done {
                     reply,
@@ -290,6 +323,7 @@ impl TurnRun {
                 };
             }
 
+            latest_batch = Some(conversation.len());
             conversation.push(Message::tool_calls(asked.clone()));
             for call in asked {
                 self.record_call(steps, &call, ToolCallStatus::Incomplete, "");
@@ -326,10 +360,101 @@ impl TurnRun {
                     calls,
                 };
             }
+
+            round += 1;
+            compacted = false;
+            if round < MAX_TOOL_ROUNDS
+                && self
+                    .context_limit
+                    .zip(round_usage)
+                    .is_some_and(|(limit, usage)| {
+                        limit > 0
+                            && usage.prompt_tokens.saturating_add(usage.completion_tokens)
+                                >= (f64::from(limit) * AUTO_COMPACT_AT) as u32
+                    })
+            {
+                match self
+                    .compact(&mut conversation, &mut latest_batch, background)
+                    .await
+                {
+                    Ok(changed) => compacted = changed,
+                    Err(reason) => {
+                        return TurnOutcome::failed(format!(
+                            "could not compact the turn: {reason}"
+                        ));
+                    }
+                }
+            }
         }
 
         log::warn!("stopping after {MAX_TOOL_ROUNDS} tool rounds");
         TurnOutcome::failed("the model kept asking for tools; stopped to avoid a loop")
+    }
+
+    /// Replaces old messages in this request only. Keep the current user input
+    /// and latest complete tool exchange available to the model verbatim.
+    async fn compact<B: Background>(
+        &self,
+        messages: &mut Vec<Message>,
+        latest_batch: &mut Option<usize>,
+        background: &B,
+    ) -> Result<bool, String> {
+        let Some(user) = messages
+            .iter()
+            .rposition(|message| message.role == Role::User)
+        else {
+            return Ok(false);
+        };
+        let end = latest_batch.unwrap_or(user);
+        let has_history = messages[..user]
+            .iter()
+            .any(|message| message.role != Role::System);
+        if !has_history && end <= user + 1 {
+            return Ok(false);
+        }
+
+        let mut input = messages[..end].to_vec();
+        input.push(Message::user(TURN_COMPACTION_PROMPT));
+        let mut request = self.provider.request(input);
+        request.model.clone_from(&self.request.model);
+        request.tools.clear();
+        request.temperature = Some(0.2);
+        let mut stream = self.provider.stream(request);
+        let mut summary = String::new();
+        loop {
+            match futures::future::select(stream.next(), background.sleep(PROVIDER_IDLE_TIMEOUT))
+                .await
+            {
+                Either::Left((Some(Ok(StreamEvent::Text(delta))), _)) => summary.push_str(&delta),
+                Either::Left((
+                    Some(Ok(StreamEvent::Finished {
+                        reason: StopReason::Stop,
+                    })),
+                    _,
+                )) if !summary.trim().is_empty() => break,
+                Either::Left((Some(Ok(StreamEvent::Finished { .. })) | None, _)) => {
+                    return Err("the provider did not return a complete summary".to_owned());
+                }
+                Either::Left((Some(Err(error)), _)) => return Err(error.to_string()),
+                Either::Right(_) => return Err("the provider stopped responding".to_owned()),
+                _ => {}
+            }
+        }
+
+        let mut compacted: Vec<_> = messages[..user]
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .cloned()
+            .collect();
+        compacted.push(Message::user(summary_message(summary.trim())));
+        compacted.push(messages[user].clone());
+        if let Some(latest) = latest_batch {
+            let start = compacted.len();
+            compacted.extend(messages.drain(*latest..));
+            *latest = start;
+        }
+        *messages = compacted;
+        Ok(true)
     }
 
     /// An ID scoped to the saved turn and step. Provider IDs are only used to
@@ -692,12 +817,23 @@ mod tests {
     /// A provider that answers from a script, one reply per request, and keeps
     /// every request so a test can read what the model was shown.
     struct Scripted {
-        replies: Mutex<VecDeque<Vec<StreamEvent>>>,
+        replies: Mutex<VecDeque<Vec<anyhow::Result<StreamEvent>>>>,
         requests: Arc<Mutex<Vec<Request>>>,
     }
 
     impl Scripted {
         fn new(replies: Vec<Vec<StreamEvent>>) -> (Arc<Self>, Arc<Mutex<Vec<Request>>>) {
+            Self::with_responses(
+                replies
+                    .into_iter()
+                    .map(|events| events.into_iter().map(Ok).collect())
+                    .collect(),
+            )
+        }
+
+        fn with_responses(
+            replies: Vec<Vec<anyhow::Result<StreamEvent>>>,
+        ) -> (Arc<Self>, Arc<Mutex<Vec<Request>>>) {
             let requests = Arc::new(Mutex::new(Vec::new()));
             (
                 Arc::new(Self {
@@ -722,7 +858,7 @@ mod tests {
                 .expect("replies lock")
                 .pop_front()
                 .unwrap_or_default();
-            futures::stream::iter(events.into_iter().map(Ok)).boxed()
+            futures::stream::iter(events).boxed()
         }
     }
 
@@ -911,7 +1047,14 @@ mod tests {
         let (provider, requests) = Scripted::new(replies);
         let request = provider.request(vec![Message::user("look")]);
         (
-            TurnRun::new(provider, Arc::new(tools), HashSet::new(), request, None),
+            TurnRun::new(
+                provider,
+                Arc::new(tools),
+                HashSet::new(),
+                request,
+                None,
+                None,
+            ),
             requests,
         )
     }
@@ -1305,6 +1448,7 @@ mod tests {
             HashSet::new(),
             request,
             None,
+            None,
         );
         let mut host = TestHost::new();
 
@@ -1337,6 +1481,7 @@ mod tests {
             HashSet::new(),
             request,
             None,
+            None,
         );
         let mut host = TestHost::new();
 
@@ -1350,6 +1495,94 @@ mod tests {
             },
             "the outcome has to say this one is actionable"
         );
+    }
+
+    #[test]
+    fn compaction_continues_the_same_turn_without_repeating_tools() {
+        for proactive in [true, false] {
+            let (tool, runs) = Counted::counted(false);
+            let tool_round = |id, path| {
+                vec![
+                    Ok(call(id, "counted", serde_json::json!({ "path": path }))),
+                    Ok(wants_tools()),
+                ]
+            };
+            let mut second = tool_round("latest", "second.txt");
+            if proactive {
+                second.insert(
+                    1,
+                    Ok(StreamEvent::Usage(Usage {
+                        prompt_tokens: 80,
+                        ..Usage::default()
+                    })),
+                );
+            }
+            let mut responses = vec![tool_round("older", "first.txt"), second];
+            if !proactive {
+                responses.push(vec![Err(humibird_providers::ContextExceeded.into())]);
+            }
+            responses.push(vec![
+                Ok(text("Previous actions summarized.")),
+                Ok(finished()),
+            ]);
+            responses.push(vec![Ok(text("done")), Ok(finished())]);
+            let (provider, requests) = Scripted::with_responses(responses);
+            let user = Message::user("look");
+            let system = Message::system("stable instructions");
+            let mut request = provider.request(vec![system.clone(), user.clone()]);
+            request.tools.push(humibird_providers::ToolDefinition {
+                name: "counted".to_owned(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            });
+            let run = TurnRun::new(
+                provider,
+                Arc::new(vec![tool]),
+                HashSet::new(),
+                request,
+                None,
+                proactive.then_some(100),
+            );
+            let mut host = TestHost::new();
+
+            let outcome = block_on(run.run(&mut host, &Inline));
+
+            let TurnOutcome::Done { reply, calls, .. } = outcome else {
+                panic!("the turn should finish: {outcome:?}");
+            };
+            assert_eq!(reply, "done");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                *runs.lock().expect("runs lock"),
+                ["first.txt", "second.txt"]
+            );
+            let requests = requests.lock().expect("requests lock");
+            assert_eq!(requests.len(), if proactive { 4 } else { 5 });
+            let summary = &requests[requests.len() - 2];
+            assert_eq!(
+                summary.messages.last().unwrap().content,
+                TURN_COMPACTION_PROMPT
+            );
+            assert!(summary.tools.is_empty());
+            assert!(
+                summary
+                    .messages
+                    .iter()
+                    .any(|message| { message.tool_call_id.as_deref() == Some("older") })
+            );
+            let resumed = requests.last().expect("the resumed request");
+            assert_eq!(resumed.tools.len(), 1);
+            assert_eq!(resumed.messages.len(), 5);
+            assert_eq!(resumed.messages[0], system);
+            assert!(
+                resumed.messages[1]
+                    .content
+                    .contains("Previous actions summarized.")
+            );
+            assert_eq!(resumed.messages[2], user);
+            assert_eq!(resumed.messages[3].tool_calls[0].id, "latest");
+            assert_eq!(resumed.messages[4].tool_call_id.as_deref(), Some("latest"));
+        }
     }
 
     #[test]

@@ -1785,6 +1785,7 @@ impl HumibirdRoot {
             Some(provider),
             self.store.clone(),
         );
+        conversation.set_context_window(self.conversation.context_window());
         conversation.set_search_key(self.search_key());
         // The subagent writes a session of its own, owned by this thread and by the
         // call that delegated it, so what it did outlives the window.
@@ -5324,6 +5325,62 @@ mod tests {
             assert_eq!(question.state, StepState::Done { failed: true });
             assert_eq!(question.result, "No result was recorded for this step.");
             assert_eq!(root.turns[1].tool_steps.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn stopping_during_compaction_preserves_tool_steps(cx: &mut TestAppContext) {
+        let (directory, workspace) = temp_workspace();
+        std::fs::write(workspace.join("notes.md"), "checkpoint\n").expect("write the file");
+        let profile = Profile::at(directory.path().join("profile"));
+        let (provider, replies) = GatedProvider::new();
+        let requests = provider.requests.clone();
+        let (window, mut cx) =
+            open_window_in_workspace(cx, Some(profile), Ok(provider), &workspace);
+        let root = window.root(&mut cx).expect("root view");
+        root.update(&mut cx, |root, _| {
+            root.conversation.set_context_window(Some(100));
+        });
+
+        send(&mut cx, &root, "read the note");
+        for (index, id) in ["first", "second"].into_iter().enumerate() {
+            let mut events = vec![StreamEvent::ToolCall(ToolCall {
+                id: id.to_owned(),
+                name: "read_file".to_owned(),
+                arguments: serde_json::json!({ "path": "notes.md" }).to_string(),
+            })];
+            if index == 1 {
+                events.push(StreamEvent::Usage(humibird_providers::Usage {
+                    prompt_tokens: 80,
+                    ..Default::default()
+                }));
+            }
+            events.push(tool_calls());
+            reply(&replies, index, events);
+            cx.run_until_parked();
+        }
+        assert!(
+            requests.lock().expect("requests lock")[2].tools.is_empty(),
+            "the model is waiting on a summary with tools disabled"
+        );
+
+        let stop = cx.debug_bounds("stop").expect("the stop button");
+        cx.simulate_click(stop.center(), Modifiers::default());
+        assert_eq!(
+            root.read_with(&cx, |root, _| root.turns[0].state.clone()),
+            TurnState::Stopped
+        );
+        let session = root.read_with(&cx, |root, _| {
+            root.session.as_ref().expect("a session").id.clone()
+        });
+        cx.simulate_keystrokes("cmd-n");
+        root.update_in(&mut cx, |root, window, cx| {
+            root.open_session(&session, window, cx);
+        });
+        root.read_with(&cx, |root, _| {
+            let steps = &root.turns[0].tool_steps;
+            assert_eq!(steps.len(), 2);
+            assert!(steps.iter().all(|step| step.result.contains("checkpoint")));
         });
     }
 

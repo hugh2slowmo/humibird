@@ -119,6 +119,7 @@ impl Conversation {
             approved,
             request,
             self.writes(),
+            self.context_limit(),
         ))
     }
 
@@ -137,9 +138,7 @@ impl Conversation {
         (self.too_long || past_the_threshold) && self.compaction_split().is_some()
     }
 
-    /// The request that would summarize the older turns, when there is one. This is
-    /// the only way a request gets shorter, so it is also what the window asks
-    /// before a turn that would not fit.
+    /// The request that would summarize older turns before sending a new turn.
     pub fn compaction_run(&mut self) -> Option<CompactionRun> {
         let split = self.compaction_split()?;
         self.compaction_request(split)
