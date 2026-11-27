@@ -125,6 +125,9 @@ shows it, so a hidden directory can be reached by asking for it by name.
 - During a long turn, the agent can summarize earlier context and continue
   with the current message and the latest tool results. Saved tool steps
   remain available if you stop while it is summarizing.
+- Tool rounds have no default limit. Set `max_tool_rounds` in `config.toml`
+  to pause after that many tool batches. A follow-up message picks up from
+  the saved results with a fresh budget.
 - **Queue** by sending while a turn runs; the message is shown above the input and
   sent next, and it survives a stop.
 - **Steer** the front queued message to end the running turn at its next message
@@ -303,6 +306,7 @@ it cannot parse is an error, because a typo should be visible:
 
 ```toml
 theme = "light"          # light | dark
+# max_tool_rounds = 128  # optional positive limit per turn
 
 [provider]
 id = "deepseek"          # deepseek | openai | openrouter | anthropic | ollama | custom

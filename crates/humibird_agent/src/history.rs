@@ -6,6 +6,7 @@
 //! in one direction — the window's turns are built from the same rows.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 
 use futures::StreamExt as _;
 use humibird_providers::{Attachment, Message, Provider, Request, ToolCall};
@@ -97,6 +98,11 @@ impl Conversation {
         self.explicit_window = window;
     }
 
+    /// Sets the optional number of completed tool batches allowed per turn.
+    pub fn set_max_tool_rounds(&mut self, rounds: Option<NonZeroUsize>) {
+        self.max_tool_rounds = rounds;
+    }
+
     /// Puts the user's message in the transcript — and in the store, so a stopped
     /// turn still leaves the message the person can see. Separate from
     /// [`start_turn`](Self::start_turn) because a turn that would not fit is
@@ -120,6 +126,7 @@ impl Conversation {
             request,
             self.writes(),
             self.context_limit(),
+            self.max_tool_rounds,
         ))
     }
 

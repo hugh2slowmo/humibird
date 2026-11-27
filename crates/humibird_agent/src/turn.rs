@@ -8,6 +8,7 @@
 //! a second turn and a test is a plain future.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,9 +26,6 @@ use crate::history::{AUTO_COMPACT_AT, summary_message};
 use crate::{Answer, Decision, StepState, ToolStep};
 
 const TURN_COMPACTION_PROMPT: &str = "Summarize the work so far so you can continue the current task. +Keep the user's requirements, decisions, tool findings, file paths, completed actions, and remaining work. +Use at most 300 words. Return only the summary.";
-
-/// How many tool rounds one turn may take before it is stopped.
-pub const MAX_TOOL_ROUNDS: usize = 128;
 
 /// How long a round may go without a single event before it is treated as a
 /// stalled connection. Reasoning deltas count, so a thinking model keeps this
@@ -116,6 +114,8 @@ pub enum TurnOutcome {
         usage: Option<Usage>,
         calls: Vec<RecordedCall>,
     },
+    /// The configured budget was reached after a complete tool batch.
+    Paused { message: String },
     /// The turn ended early, and `message` is what the person should read.
     ///
     /// `context_exceeded` says the provider refused the request as too long. That
@@ -158,6 +158,7 @@ pub struct TurnRun {
     approved: HashSet<String>,
     pub(crate) request: Request,
     context_limit: Option<u32>,
+    max_tool_rounds: Option<NonZeroUsize>,
     /// Where the turn records what it did, when the conversation has a store. The
     /// turn writes; the window only reads.
     session: Option<SessionWrites>,
@@ -180,6 +181,7 @@ impl TurnRun {
         request: Request,
         session: Option<SessionWrites>,
         context_limit: Option<u32>,
+        max_tool_rounds: Option<NonZeroUsize>,
     ) -> Self {
         Self {
             provider,
@@ -188,6 +190,7 @@ impl TurnRun {
             request,
             session,
             context_limit,
+            max_tool_rounds,
         }
     }
 
@@ -222,13 +225,12 @@ impl TurnRun {
         let mut latest_batch = None;
         let mut compacted = false;
 
-        'rounds: while round < MAX_TOOL_ROUNDS {
+        'rounds: loop {
             let mut round_request = self.request.clone();
             round_request.messages = conversation.clone();
             let mut asked = Vec::new();
             log::info!(
-                "round {} of at most {MAX_TOOL_ROUNDS}: {} message(s)",
-                round + 1,
+                "request after {round} tool round(s): {} message(s)",
                 conversation.len()
             );
             let mut stream = self.provider.stream(round_request);
@@ -362,16 +364,25 @@ impl TurnRun {
             }
 
             round += 1;
+            if self
+                .max_tool_rounds
+                .is_some_and(|limit| round >= limit.get())
+            {
+                log::info!("pausing after {round} tool round(s)");
+                return TurnOutcome::Paused {
+                    message: format!("Tool round budget reached ({round})."),
+                };
+            }
+
             compacted = false;
-            if round < MAX_TOOL_ROUNDS
-                && self
-                    .context_limit
-                    .zip(round_usage)
-                    .is_some_and(|(limit, usage)| {
-                        limit > 0
-                            && usage.prompt_tokens.saturating_add(usage.completion_tokens)
-                                >= (f64::from(limit) * AUTO_COMPACT_AT) as u32
-                    })
+            if self
+                .context_limit
+                .zip(round_usage)
+                .is_some_and(|(limit, usage)| {
+                    limit > 0
+                        && usage.prompt_tokens.saturating_add(usage.completion_tokens)
+                            >= (f64::from(limit) * AUTO_COMPACT_AT) as u32
+                })
             {
                 match self
                     .compact(&mut conversation, &mut latest_batch, background)
@@ -386,9 +397,6 @@ impl TurnRun {
                 }
             }
         }
-
-        log::warn!("stopping after {MAX_TOOL_ROUNDS} tool rounds");
-        TurnOutcome::failed("the model kept asking for tools; stopped to avoid a loop")
     }
 
     /// Replaces old messages in this request only. Keep the current user input
@@ -1054,6 +1062,7 @@ mod tests {
                 request,
                 None,
                 None,
+                None,
             ),
             requests,
         )
@@ -1449,6 +1458,7 @@ mod tests {
             request,
             None,
             None,
+            None,
         );
         let mut host = TestHost::new();
 
@@ -1480,6 +1490,7 @@ mod tests {
             Arc::new(Vec::new()),
             HashSet::new(),
             request,
+            None,
             None,
             None,
         );
@@ -1542,6 +1553,7 @@ mod tests {
                 request,
                 None,
                 proactive.then_some(100),
+                None,
             );
             let mut host = TestHost::new();
 
@@ -1599,30 +1611,27 @@ mod tests {
     }
 
     #[test]
-    fn the_loop_stops_asking_after_the_round_limit() {
+    fn the_budget_pauses_after_the_full_tool_batch() {
         let (tool, runs) = Counted::counted(false);
-        let replies = (0..MAX_TOOL_ROUNDS)
-            .map(|round| {
-                vec![
-                    call(
-                        &format!("call_{round}"),
-                        "counted",
-                        serde_json::json!({ "path": "a.txt" }),
-                    ),
-                    wants_tools(),
-                ]
-            })
-            .collect();
-        let (run, _requests) = turn(replies, vec![tool]);
+        let batch = vec![
+            call("first", "counted", serde_json::json!({ "path": "a.txt" })),
+            call("second", "counted", serde_json::json!({ "path": "b.txt" })),
+            wants_tools(),
+        ];
+        let (mut run, requests) = turn(vec![batch], vec![tool]);
+        run.max_tool_rounds = NonZeroUsize::new(1);
         let mut host = TestHost::new();
 
         let outcome = block_on(run.run(&mut host, &Inline));
 
         assert_eq!(
             outcome,
-            TurnOutcome::failed("the model kept asking for tools; stopped to avoid a loop")
+            TurnOutcome::Paused {
+                message: "Tool round budget reached (1).".to_owned()
+            }
         );
-        assert_eq!(runs.lock().expect("runs lock").len(), MAX_TOOL_ROUNDS);
+        assert_eq!(*runs.lock().expect("runs lock"), ["a.txt", "b.txt"]);
+        assert_eq!(requests.lock().expect("requests lock").len(), 1);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //!
 //! The session owns its *inputs* here; the turn loop itself is in [`turn`].
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,8 +26,8 @@ mod turn;
 pub use history::{AUTO_COMPACT_AT, COMPACTION_PROMPT, CompactionRun, THREAD_TITLE_PROMPT};
 pub use mcp::McpServers;
 pub use turn::{
-    AgentEvent, Background, MAX_TOOL_ROUNDS, PROVIDER_IDLE_TIMEOUT, RecordedCall, TurnHost,
-    TurnOutcome, TurnRun, summarize_arguments,
+    AgentEvent, Background, PROVIDER_IDLE_TIMEOUT, RecordedCall, TurnHost, TurnOutcome, TurnRun,
+    summarize_arguments,
 };
 
 /// One tool call the model made during a turn, as it appears to the window:
@@ -121,6 +122,7 @@ pub struct Conversation {
     /// which wins over what the adapter catalogues: the listing can know a model
     /// the preset does not, and the profile can know better than both.
     explicit_window: Option<u32>,
+    max_tool_rounds: Option<NonZeroUsize>,
     /// Whether the last turn was refused for being too long. A reported size is
     /// the cheap signal, but it only exists for models the catalogue describes
     /// and only after a reply; a refusal is what a thread on any other model has.
@@ -221,6 +223,7 @@ impl Conversation {
             transcript: Vec::new(),
             compaction: None,
             context_tokens: 0,
+            max_tool_rounds: None,
             explicit_window: None,
             too_long: false,
             names_thread: scope == Scope::Root,

@@ -1,11 +1,10 @@
 //! The profile's `config.toml`.
 //!
-//! Only what the app can act on today lives here: the theme and any provider
-//! overrides. Missing keys fall back to the app's defaults, and unknown keys are
-//! ignored so a file written by a newer version still loads; an invalid value is
-//! an error, because a typo should be visible rather than silently ignored.
+//! Missing keys fall back to the app's defaults. Unknown keys are ignored so a
+//! file from a newer version still loads. Invalid values are reported.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
@@ -83,6 +82,9 @@ impl Default for ProviderConfig {
 #[serde(default)]
 pub struct Config {
     pub theme: Theme,
+    /// Optional budget for tool batches per turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tool_rounds: Option<NonZeroUsize>,
     pub provider: ProviderConfig,
     /// Endpoint and model overrides per provider id, written as
     /// `[providers.<id>]`. They belong to the provider, not to the profile's current
@@ -419,6 +421,7 @@ mod tests {
         let profile = Profile::at(directory.path().join("profiles/default"));
         let config = Config {
             theme: Theme::Dark,
+            max_tool_rounds: NonZeroUsize::new(128),
             provider: ProviderConfig {
                 id: "deepseek".to_owned(),
                 base_url: None,
@@ -434,6 +437,7 @@ mod tests {
         assert_eq!(profile.config().expect("it reads back"), config);
         let contents = std::fs::read_to_string(profile.config_path()).expect("read config");
         assert!(contents.contains("theme = \"dark\""), "{contents}");
+        assert!(contents.contains("max_tool_rounds = 128"), "{contents}");
         assert!(
             contents.contains("model = \"deepseek-reasoner\""),
             "{contents}"

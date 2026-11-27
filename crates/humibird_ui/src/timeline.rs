@@ -176,6 +176,7 @@ fn turn_view(
             Some((message.clone(), theme.warning_border, theme.warning_soft))
         }
         TurnState::Stopped => Some(("Stopped.".to_owned(), theme.border, theme.hover_bg)),
+        TurnState::Paused(message) => Some((message.clone(), theme.border, theme.hover_bg)),
         TurnState::Streaming | TurnState::Done => None,
     };
 
@@ -405,7 +406,7 @@ fn subagent_body(
     let work = &subagent.work;
     let running = matches!(work.state, TurnState::Streaming);
     let notice = match &work.state {
-        TurnState::Failed(message) => Some(message.clone()),
+        TurnState::Failed(message) | TurnState::Paused(message) => Some(message.clone()),
         TurnState::Stopped => Some("Stopped.".to_owned()),
         TurnState::Streaming | TurnState::Done => None,
     };

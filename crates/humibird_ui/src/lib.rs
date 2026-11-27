@@ -356,6 +356,7 @@ pub(crate) enum TurnState {
     Done,
     /// The user stopped the turn; what streamed is kept, the rest is not.
     Stopped,
+    Paused(String),
     Failed(String),
 }
 
@@ -1219,6 +1220,8 @@ impl HumibirdRoot {
             // `send` already failed the turn when there is no provider, so this only
             // comes back empty if the window went away.
             let prepared = this.update(cx, |root, _| {
+                root.conversation
+                    .set_max_tool_rounds(root.config.max_tool_rounds);
                 root.conversation.start_turn(root.approved_tools.clone())
             });
             let Ok(Some(run)) = prepared else {
@@ -1786,6 +1789,7 @@ impl HumibirdRoot {
             self.store.clone(),
         );
         conversation.set_context_window(self.conversation.context_window());
+        conversation.set_max_tool_rounds(self.config.max_tool_rounds);
         conversation.set_search_key(self.search_key());
         // The subagent writes a session of its own, owned by this thread and by the
         // call that delegated it, so what it did outlives the window.
@@ -1842,6 +1846,7 @@ impl HumibirdRoot {
 
             let text = match &outcome {
                 TurnOutcome::Done { reply, .. } => reply.clone(),
+                TurnOutcome::Paused { message } => message.clone(),
                 TurnOutcome::Failed { message, .. } => format!("error: {message}"),
             };
             this.update(cx, |root, cx| {
@@ -1852,6 +1857,7 @@ impl HumibirdRoot {
                 {
                     subagent.work.state = match &outcome {
                         TurnOutcome::Done { .. } => TurnState::Done,
+                        TurnOutcome::Paused { message } => TurnState::Paused(message.clone()),
                         TurnOutcome::Failed { message, .. } => TurnState::Failed(message.clone()),
                     };
                     subagent.work.stop_thinking();
@@ -1881,6 +1887,11 @@ impl HumibirdRoot {
                     current.state = TurnState::Done;
                     // The answer is what the user came for; the thinking folds away
                     // and stays one click from view.
+                    current.stop_thinking();
+                }
+                TurnOutcome::Paused { message } => {
+                    current.state =
+                        TurnState::Paused(format!("{message} Send a follow-up to continue."));
                     current.stop_thinking();
                 }
                 TurnOutcome::Failed { message, .. } => {
@@ -7660,29 +7671,81 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_model_that_keeps_calling_tools_is_stopped(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().expect("temp dir");
+    fn an_unlimited_turn_can_finish_after_129_tool_rounds(cx: &mut TestAppContext) {
+        let (directory, workspace) = temp_workspace();
         let profile = Profile::at(directory.path().join("profile"));
-        let forever = vec![
-            StreamEvent::ToolCall(ToolCall {
-                id: "call_1".to_owned(),
-                name: "list_directory".to_owned(),
-                arguments: "{}".to_owned(),
-            }),
-            tool_calls(),
-        ];
-        let (provider, requests) = scripted(Vec::new(), forever);
-        let (window, mut cx) = open_window_with(cx, Some(profile), Ok(provider));
+        let answer = vec![text("finished after 129 rounds"), finished()];
+        let rounds = (0..129)
+            .map(|index| {
+                vec![
+                    StreamEvent::ToolCall(ToolCall {
+                        id: format!("call_{index}"),
+                        name: "list_directory".to_owned(),
+                        arguments: serde_json::json!({ "path": "." }).to_string(),
+                    }),
+                    tool_calls(),
+                ]
+            })
+            .chain(std::iter::once(answer.clone()))
+            .collect();
+        let (provider, _) = scripted(rounds, answer);
+        let (window, mut cx) =
+            open_window_in_workspace(cx, Some(profile), Ok(provider), &workspace);
         let root = window.root(&mut cx).expect("root view");
 
-        send(&mut cx, &root, "loop forever");
+        send(&mut cx, &root, "a long task");
 
-        let state = root.read_with(&cx, |root, _| root.turns[0].state.clone());
-        assert!(
-            matches!(&state, TurnState::Failed(message) if message.contains("kept asking")),
-            "{state:?}"
+        root.read_with(&cx, |root, _| {
+            let turn = &root.turns[0];
+            assert_eq!(turn.state, TurnState::Done);
+            assert_eq!(turn.tool_steps.len(), 129);
+            assert_eq!(turn.assistant_text, "finished after 129 rounds");
+        });
+    }
+
+    #[gpui::test]
+    fn a_configured_tool_budget_pauses_and_the_next_message_can_continue(cx: &mut TestAppContext) {
+        let (directory, workspace) = temp_workspace();
+        std::fs::write(workspace.join("notes.md"), "checkpoint\n").expect("write the file");
+        let profile = Profile::at(directory.path().join("profile"));
+        profile
+            .save_config(&Config {
+                max_tool_rounds: std::num::NonZeroUsize::new(2),
+                ..Config::default()
+            })
+            .expect("save the budget");
+        let round = |id: &str| {
+            vec![
+                StreamEvent::ToolCall(ToolCall {
+                    id: id.to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({ "path": "notes.md" }).to_string(),
+                }),
+                tool_calls(),
+            ]
+        };
+        let answer = vec![text("continued"), finished()];
+        let (provider, requests) = scripted(
+            vec![
+                round("first"),
+                round("second"),
+                round("after_pause"),
+                answer.clone(),
+            ],
+            answer,
         );
-        assert_eq!(requests.lock().expect("requests lock").len(), 128);
+        let (window, mut cx) =
+            open_window_in_workspace(cx, Some(profile), Ok(provider), &workspace);
+        let root = window.root(&mut cx).expect("root view");
+
+        send(&mut cx, &root, "read the note");
+
+        root.read_with(&cx, |root, _| {
+            let turn = &root.turns[0];
+            assert!(matches!(&turn.state, TurnState::Paused(message) if message.contains("(2)")));
+            assert_eq!(turn.tool_steps.len(), 2);
+        });
+        assert_eq!(requests.lock().expect("requests lock").len(), 2);
         let session = root.read_with(&cx, |root, _| {
             root.session.as_ref().expect("a session").id.clone()
         });
@@ -7692,8 +7755,26 @@ mod tests {
         });
         assert_eq!(
             root.read_with(&cx, |root, _| root.turns[0].tool_steps.len()),
-            128,
-            "the tool history survives hitting the limit"
+            2
+        );
+
+        send(&mut cx, &root, "continue");
+        root.read_with(&cx, |root, _| {
+            let follow_up = &root.turns[1];
+            assert_eq!(follow_up.state, TurnState::Done);
+            assert_eq!(follow_up.tool_steps.len(), 1);
+            assert_eq!(follow_up.assistant_text, "continued");
+        });
+        let requests = requests.lock().expect("requests lock");
+        assert_eq!(
+            requests[2]
+                .messages
+                .iter()
+                .filter(|message| message.tool_call_id.is_some()
+                    && message.content.contains("checkpoint"))
+                .count(),
+            2,
+            "the follow-up can see both saved results"
         );
     }
 
