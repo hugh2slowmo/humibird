@@ -299,15 +299,29 @@ impl Provider for OpenAiCompatible {
 
             let mut lines = BufReader::new(response.into_body()).lines();
             let mut decoder = StreamDecoder::default();
+            let mut finished = None;
+            let mut reported_usage = false;
 
             while let Some(line) = lines.next().await {
                 let line = line?;
                 for event in decoder.push(&line)? {
-                    yield event;
+                    match event {
+                        StreamEvent::Finished { .. } => finished = Some(event),
+                        StreamEvent::Usage(_) => {
+                            reported_usage = true;
+                            yield event;
+                        }
+                        _ => yield event,
+                    }
                 }
-                if decoder.is_finished() {
+                if decoder.is_finished() || (finished.is_some() && reported_usage) {
                     break;
                 }
+            }
+            // Compatible servers can send usage after the finish reason. Emit
+            // the terminal event after usage, including on servers that omit it.
+            if let Some(event) = finished {
+                yield event;
             }
         })
     }
@@ -398,15 +412,15 @@ mod tests {
             vec![
                 StreamEvent::Text("Hel".to_owned()),
                 StreamEvent::Text("lo".to_owned()),
-                StreamEvent::Finished {
-                    reason: StopReason::Stop
-                },
                 StreamEvent::Usage(Usage {
                     prompt_tokens: 4,
                     completion_tokens: 2,
                     total_tokens: 6,
                     cache_hit_tokens: 0,
                 }),
+                StreamEvent::Finished {
+                    reason: StopReason::Stop
+                },
             ]
         );
     }
