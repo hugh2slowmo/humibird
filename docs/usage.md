@@ -118,7 +118,10 @@ shows it, so a hidden directory can be reached by asking for it by name.
 - **Send** with Enter. With no model selected, Enter keeps the draft and opens the
   model list instead of starting a turn that nothing can answer.
 - **Stop** replaces Send while a turn runs. Stopping keeps the text that already
-  streamed, marks the turn stopped, and never writes a half-written reply.
+  streamed in the current view and marks the turn stopped. Finished tool steps
+  and their results remain available when you reopen the thread. The next
+  message also carries those results and identifies steps whose results are
+  still unknown.
 - **Queue** by sending while a turn runs; the message is shown above the input and
   sent next, and it survives a stop.
 - **Steer** the front queued message to end the running turn at its next message

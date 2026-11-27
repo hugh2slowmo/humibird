@@ -133,6 +133,8 @@ pub struct Conversation {
 /// One message the model can see, and where it sits in the conversation.
 struct Entry {
     message: humibird_providers::Message,
+    /// The stored user message that opened this turn.
+    user_message_id: Option<String>,
     /// Which turn this message belongs to, counted from zero.
     turn: usize,
     /// The `seq` of the turn's user message, when it reached the store.

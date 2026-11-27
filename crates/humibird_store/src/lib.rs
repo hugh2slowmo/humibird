@@ -515,40 +515,67 @@ impl Store {
         Ok(Message { seq, ..message })
     }
 
-    /// Records one tool call of a turn, attached to the assistant message of the
-    /// round that asked for it. The message is the transcript; this is the step,
-    /// so a reopened session can show what ran and whether it worked.
+    /// Records a step, or replaces its incomplete status with its result.
+    /// The write runs on the database thread, even when called inside a future.
     pub fn append_tool_call(&self, session_id: &str, call: ToolCallRecord) -> Result<()> {
         let session_id = session_id.to_owned();
-        block_on(self.connection.write(move |connection| -> Result<()> {
-            connection.exec_bound::<(&str, &str, &str, &str, &str, &str, &str, i64)>(
-                "INSERT INTO tool_calls
+        let (send, receive) = std::sync::mpsc::channel();
+        // sqlez queues the callback immediately. Wait on a channel so this
+        // also works when the caller is already inside a futures executor.
+        let _write = self.connection.write(move |connection| {
+            let result = (|| {
+                connection.exec_bound::<(&str, &str, &str, &str, &str, &str, &str, i64)>(
+                    "INSERT INTO tool_calls
                      (id, session_id, message_id, name, args, result, status, created_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )?((
-                call.id.as_str(),
-                session_id.as_str(),
-                call.message_id.as_str(),
-                call.name.as_str(),
-                call.arguments.as_str(),
-                call.result.as_str(),
-                call.status.as_str(),
-                now_millis(),
-            ))?;
-            Ok(())
-        }))
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT(id) DO UPDATE SET result = excluded.result, status = excluded.status
+                     WHERE tool_calls.session_id = excluded.session_id
+                       AND tool_calls.message_id = excluded.message_id
+                       AND tool_calls.status = 'incomplete'",
+                )?((
+                    call.id.as_str(),
+                    session_id.as_str(),
+                    call.message_id.as_str(),
+                    call.name.as_str(),
+                    call.arguments.as_str(),
+                    call.result.as_str(),
+                    call.status.as_str(),
+                    now_millis(),
+                ))?;
+                Ok(())
+            })();
+            let _ = send.send(result);
+        });
+        receive.recv().context("the SQLite write queue closed")?
     }
 
     /// The tool calls of a session, in the order they ran.
     pub fn tool_calls(&self, session_id: &str) -> Result<Vec<ToolCallRecord>> {
+        self.read_tool_calls(session_id, None)
+    }
+
+    /// The tool calls attached to one message, in the order they ran.
+    pub fn tool_calls_for_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<Vec<ToolCallRecord>> {
+        self.read_tool_calls(session_id, Some(message_id))
+    }
+
+    fn read_tool_calls(
+        &self,
+        session_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<Vec<ToolCallRecord>> {
         let rows = self
             .connection
-            .select_bound::<&str, (String, String, String, String, Option<String>, String)>(
+            .select_bound::<(&str, Option<&str>), (String, String, String, String, Option<String>, String)>(
                 "SELECT id, message_id, name, args, result, status
                  FROM tool_calls
-                 WHERE session_id = ?
+                 WHERE session_id = ?1 AND (?2 IS NULL OR message_id = ?2)
                  ORDER BY rowid",
-            )?(session_id)?;
+            )?((session_id, message_id))?;
 
         rows.into_iter()
             .map(|(id, message_id, name, arguments, result, status)| {
@@ -774,9 +801,9 @@ impl Role {
 /// the model is told the same thing either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCallRecord {
-    /// The provider's call id, so a stored result can be paired with its call.
+    /// The stored step ID. Older rows use the provider's call ID.
     pub id: String,
-    /// The assistant message of the round that asked for the call.
+    /// The user or assistant message this step belongs to.
     pub message_id: String,
     pub name: String,
     /// The arguments as JSON text, exactly as the model produced them.
@@ -788,6 +815,7 @@ pub struct ToolCallRecord {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolCallStatus {
+    Incomplete,
     Done,
     Failed,
 }
@@ -795,6 +823,7 @@ pub enum ToolCallStatus {
 impl ToolCallStatus {
     fn as_str(self) -> &'static str {
         match self {
+            Self::Incomplete => "incomplete",
             Self::Done => "done",
             Self::Failed => "failed",
         }
@@ -802,6 +831,7 @@ impl ToolCallStatus {
 
     fn from_column(value: &str) -> Result<Self> {
         Ok(match value {
+            "incomplete" => Self::Incomplete,
             "done" => Self::Done,
             "failed" => Self::Failed,
             other => anyhow::bail!("unknown tool call status {other:?}"),

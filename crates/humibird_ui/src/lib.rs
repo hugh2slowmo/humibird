@@ -20,7 +20,7 @@ use humibird_providers::{
     Anthropic, Attachment, DiscoveredModel, Effort, OpenAiCompatible, Provider,
     Thinking as ThinkingRequest,
 };
-use humibird_store::{Compaction, Role, Session, Store, ToolCallStatus};
+use humibird_store::{Compaction, Role, Session, Store, ToolCallRecord, ToolCallStatus};
 use humibird_tools::{DELEGATION_CANCELLED, Delegation, Question};
 use language::LanguageRegistry;
 use markdown::Markdown;
@@ -2557,39 +2557,49 @@ fn restore_turns(
                     _answer_watch: answer_watch,
                 })
             }
-            Role::Assistant => {
-                let turn_index = turns.len().saturating_sub(1);
-                match turns.last_mut() {
-                    Some(turn) => {
-                        turn.assistant
-                            .update(cx, |markdown, cx| markdown.append(&message.content, cx));
-                        turn.assistant_text = message.content;
-                        for call in calls.iter().filter(|call| call.message_id == message.id) {
-                            if call.name == "delegate" {
-                                delegated.push(DelegatedStep {
-                                    turn: turn_index,
-                                    step: turn.tool_steps.len(),
-                                    call: call.id.clone(),
-                                });
-                            }
-                            turn.tool_steps.push(ToolStep {
-                                name: call.name.clone(),
-                                summary: summarize_arguments(&call.arguments),
-                                arguments: call.arguments.clone(),
-                                result: call.result.clone(),
-                                state: StepState::Done {
-                                    failed: call.status == ToolCallStatus::Failed,
-                                },
-                            });
-                        }
-                    }
-                    None => log::warn!("ignoring message {}: it answers no turn", message.id),
+            Role::Assistant => match turns.last_mut() {
+                Some(turn) => {
+                    turn.assistant
+                        .update(cx, |markdown, cx| markdown.append(&message.content, cx));
+                    turn.assistant_text = message.content;
                 }
+                None => log::warn!("ignoring message {}: it answers no turn", message.id),
+            },
+            Role::Tool => continue,
+        }
+        let turn_index = turns.len().saturating_sub(1);
+        if let Some(turn) = turns.last_mut() {
+            // New calls belong to the user message, while older sessions attach
+            // them to the reply. Both belong to the same turn.
+            for call in calls.iter().filter(|call| call.message_id == message.id) {
+                if call.name == "delegate" {
+                    delegated.push(DelegatedStep {
+                        turn: turn_index,
+                        step: turn.tool_steps.len(),
+                        call: call.id.clone(),
+                    });
+                }
+                turn.tool_steps.push(restore_tool_step(call));
             }
-            Role::Tool => {}
         }
     }
     (turns, delegated)
+}
+
+fn restore_tool_step(call: &ToolCallRecord) -> ToolStep {
+    ToolStep {
+        name: call.name.clone(),
+        summary: summarize_arguments(&call.arguments),
+        arguments: call.arguments.clone(),
+        result: if call.status == ToolCallStatus::Incomplete {
+            "No result was recorded for this step.".to_owned()
+        } else {
+            call.result.clone()
+        },
+        state: StepState::Done {
+            failed: call.status != ToolCallStatus::Done,
+        },
+    }
 }
 
 /// The card of a task a restored turn delegated: what it was asked, the calls it
@@ -2644,18 +2654,7 @@ fn restore_subagent(
         } else {
             TurnState::Stopped
         },
-        tool_steps: calls
-            .into_iter()
-            .map(|call| ToolStep {
-                name: call.name.clone(),
-                summary: summarize_arguments(&call.arguments),
-                arguments: call.arguments.clone(),
-                result: call.result.clone(),
-                state: StepState::Done {
-                    failed: call.status == ToolCallStatus::Failed,
-                },
-            })
-            .collect(),
+        tool_steps: calls.iter().map(restore_tool_step).collect(),
         expanded_steps: HashSet::new(),
         seq: None,
         _answer_watch: watch,
@@ -5265,6 +5264,69 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn interrupted_tool_steps_survive_reopening(cx: &mut TestAppContext) {
+        let (directory, workspace) = temp_workspace();
+        std::fs::write(workspace.join("notes.md"), "checkpoint\n").expect("write the file");
+        let profile = Profile::at(directory.path().join("profile"));
+        let (provider, replies) = GatedProvider::new();
+        let (window, mut cx) =
+            open_window_in_workspace(cx, Some(profile), Ok(provider), &workspace);
+        let root = window.root(&mut cx).expect("root view");
+
+        let read = StreamEvent::ToolCall(ToolCall {
+            id: "read".to_owned(),
+            name: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": "notes.md" }).to_string(),
+        });
+        send(&mut cx, &root, "read the note");
+        let mut first_round = vec![read.clone()];
+        first_round.extend(ask_call("question", "Proceed?", &["Yes", "No"], false));
+        reply(&replies, 0, first_round);
+        cx.run_until_parked();
+
+        let stop = cx.debug_bounds("stop").expect("the stop button");
+        cx.simulate_click(stop.center(), Modifiers::default());
+        assert_eq!(
+            root.read_with(&cx, |root, _| root.turns[0].state.clone()),
+            TurnState::Stopped
+        );
+
+        send(&mut cx, &root, "read it again");
+        reply(&replies, 1, vec![read, tool_calls()]);
+        cx.run_until_parked();
+        reply(&replies, 2, vec![text("an unfinished reply")]);
+        replies.lock().expect("replies lock")[2].close_channel();
+        cx.run_until_parked();
+        assert!(root.read_with(&cx, |root, _| {
+            matches!(root.turns[1].state, TurnState::Failed(_))
+        }));
+
+        let session = root.read_with(&cx, |root, _| {
+            root.session.as_ref().expect("a session").id.clone()
+        });
+        cx.simulate_keystrokes("cmd-n");
+        root.update_in(&mut cx, |root, window, cx| {
+            root.open_session(&session, window, cx);
+        });
+        root.read_with(&cx, |root, _| {
+            assert_eq!(root.turns.len(), 2);
+            for turn in &root.turns {
+                let read = &turn.tool_steps[0];
+                assert_eq!(read.name, "read_file");
+                assert_eq!(read.state, StepState::Done { failed: false });
+                assert!(read.result.contains("checkpoint"));
+                assert!(turn.assistant_text.is_empty());
+            }
+            assert_eq!(root.turns[0].tool_steps.len(), 2);
+            let question = &root.turns[0].tool_steps[1];
+            assert_eq!(question.name, "ask_user");
+            assert_eq!(question.state, StepState::Done { failed: true });
+            assert_eq!(question.result, "No result was recorded for this step.");
+            assert_eq!(root.turns[1].tool_steps.len(), 1);
+        });
+    }
+
     /// A provider that answers from a script, one response per request. Once
     /// the script runs out it repeats `fallback`, which is how a looping model
     /// is simulated.
@@ -7552,7 +7614,7 @@ mod tests {
             }),
             tool_calls(),
         ];
-        let (provider, _requests) = scripted(Vec::new(), forever);
+        let (provider, requests) = scripted(Vec::new(), forever);
         let (window, mut cx) = open_window_with(cx, Some(profile), Ok(provider));
         let root = window.root(&mut cx).expect("root view");
 
@@ -7562,6 +7624,19 @@ mod tests {
         assert!(
             matches!(&state, TurnState::Failed(message) if message.contains("kept asking")),
             "{state:?}"
+        );
+        assert_eq!(requests.lock().expect("requests lock").len(), 128);
+        let session = root.read_with(&cx, |root, _| {
+            root.session.as_ref().expect("a session").id.clone()
+        });
+        cx.simulate_keystrokes("cmd-n");
+        root.update_in(&mut cx, |root, window, cx| {
+            root.open_session(&session, window, cx);
+        });
+        assert_eq!(
+            root.read_with(&cx, |root, _| root.turns[0].tool_steps.len()),
+            128,
+            "the tool history survives hitting the limit"
         );
     }
 

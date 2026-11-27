@@ -8,10 +8,8 @@
 use std::collections::HashSet;
 
 use futures::StreamExt as _;
-use humibird_providers::{Attachment, Message, Provider, Request};
-use humibird_store::{
-    Compaction, Role as StoredRole, Session, Store, ToolCallRecord, ToolCallStatus,
-};
+use humibird_providers::{Attachment, Message, Provider, Request, ToolCall};
+use humibird_store::{Compaction, Role as StoredRole, Session, Store, ToolCallStatus};
 
 use crate::{Conversation, Entry, TurnOutcome, TurnRun};
 
@@ -191,10 +189,8 @@ impl Conversation {
         self.transcript.last().and_then(|entry| entry.turn_seq)
     }
 
-    /// Writes what the turn did — to the store, so a reopened thread has it, and to
-    /// the transcript, so the next request carries it. The transcript is
-    /// append-only: a failed turn contributes its user message and nothing else,
-    /// which is exactly what a reopened thread would send.
+    /// Appends a completed reply to the model transcript and the store. The
+    /// turn saves tool steps as they happen, independently of the reply.
     pub fn finish_turn(&mut self, outcome: &TurnOutcome) {
         if let TurnOutcome::Failed {
             context_exceeded: true,
@@ -203,12 +199,7 @@ impl Conversation {
         {
             self.too_long = true;
         }
-        let TurnOutcome::Done {
-            reply,
-            usage,
-            calls,
-        } = outcome
-        else {
+        let TurnOutcome::Done { reply, usage, .. } = outcome else {
             return;
         };
         // The request went through, so whatever was too long is not any more.
@@ -226,6 +217,7 @@ impl Conversation {
         let turn_seq = self.transcript.last().and_then(|entry| entry.turn_seq);
         self.transcript.push(Entry {
             message: Message::assistant(reply.clone()),
+            user_message_id: None,
             turn,
             turn_seq,
         });
@@ -252,26 +244,6 @@ impl Conversation {
             )
         {
             log::warn!("could not record token usage: {error:#}");
-        }
-        // The steps the person saw are attached to the reply so a reopened thread
-        // can show them (invariant 6).
-        for call in calls {
-            let status = if call.failed {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Done
-            };
-            let record = ToolCallRecord {
-                id: call.id.clone(),
-                message_id: message.id.clone(),
-                name: call.name.clone(),
-                arguments: call.arguments.clone(),
-                result: call.result.clone(),
-                status,
-            };
-            if let Err(error) = store.append_tool_call(session, record) {
-                log::warn!("could not record the {} call: {error:#}", call.name);
-            }
         }
     }
 
@@ -342,11 +314,12 @@ impl Conversation {
     /// Adds the user's message to the transcript and the store. The store's row
     /// number is what a later compaction records as its boundary.
     fn append_user(&mut self, text: &str, attachments: &[Attachment]) {
-        let seq = match (&self.store, &self.session) {
+        let stored = match (&self.store, &self.session) {
             (Some(store), Some(session)) => {
+                append_unanswered_steps(&mut self.transcript, store, session);
                 let attachments = Attachment::list_to_json(attachments);
                 match store.append_message_with(session, StoredRole::User, text, &attachments) {
-                    Ok(message) => Some(message.seq),
+                    Ok(message) => Some(message),
                     Err(error) => {
                         log::warn!("could not append the user message: {error:#}");
                         None
@@ -362,8 +335,9 @@ impl Conversation {
         message.attachments = attachments.to_vec();
         self.transcript.push(Entry {
             message,
+            turn_seq: stored.as_ref().map(|message| message.seq),
+            user_message_id: stored.map(|message| message.id),
             turn,
-            turn_seq: seq,
         });
     }
 
@@ -373,6 +347,10 @@ impl Conversation {
         let session = self.session.clone()?;
         Some(crate::turn::SessionWrites {
             needs_title: self.names_thread && self.session_has_no_title(&store, &session),
+            user_message_id: self
+                .transcript
+                .last()
+                .and_then(|entry| entry.user_message_id.clone()),
             store,
             session,
         })
@@ -407,6 +385,9 @@ impl Conversation {
 
         let mut transcript: Vec<Entry> = Vec::with_capacity(rows.len());
         for row in rows {
+            if row.role == StoredRole::User {
+                append_unanswered_steps(&mut transcript, store, session);
+            }
             // A turn opens with the user's message; everything after it answers it.
             let turn = match transcript.last() {
                 None => 0,
@@ -417,6 +398,7 @@ impl Conversation {
                 _ => transcript.last().and_then(|entry| entry.turn_seq),
             };
             transcript.push(Entry {
+                user_message_id: (row.role == StoredRole::User).then_some(row.id),
                 message: match row.role {
                     StoredRole::User => {
                         let mut message = Message::user(row.content);
@@ -430,6 +412,7 @@ impl Conversation {
                 turn_seq,
             });
         }
+        append_unanswered_steps(&mut transcript, store, session);
         transcript
     }
 
@@ -458,6 +441,61 @@ impl Conversation {
             })
             .unwrap_or(0)
     }
+}
+
+/// Rebuilds the tool exchange of a turn whose user message never got a reply.
+/// Project it once, before appending the next user message, so subsequent
+/// requests keep the same history prefix.
+fn append_unanswered_steps(transcript: &mut Vec<Entry>, store: &Store, session: &str) {
+    let Some(entry) = transcript.last() else {
+        return;
+    };
+    let Some(message_id) = entry.user_message_id.as_deref() else {
+        return;
+    };
+    let steps = match store.tool_calls_for_message(session, message_id) {
+        Ok(steps) if steps.is_empty() => return,
+        Ok(steps) => steps,
+        Err(error) => {
+            log::warn!("could not restore the interrupted tool exchange: {error:#}");
+            return;
+        }
+    };
+
+    let turn = entry.turn;
+    let turn_seq = entry.turn_seq;
+    let (calls, results): (Vec<_>, Vec<_>) = steps
+        .into_iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let id = format!("call_{turn}_{index}");
+            let result = if step.status == ToolCallStatus::Incomplete {
+                "The turn was interrupted before a tool result was recorded. Execution is unconfirmed."
+                    .to_owned()
+            } else {
+                step.result
+            };
+            (
+                ToolCall {
+                    id: id.clone(),
+                    name: step.name,
+                    arguments: step.arguments,
+                },
+                Message::tool_result(id, result),
+            )
+        })
+        .unzip();
+
+    transcript.extend(
+        std::iter::once(Message::tool_calls(calls))
+            .chain(results)
+            .map(|message| Entry {
+                message,
+                user_message_id: None,
+                turn,
+                turn_seq,
+            }),
+    );
 }
 
 /// Whether a turn has been replaced in the request by the summary.
@@ -534,7 +572,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::{RecordedCall, TurnOutcome};
+    use crate::TurnOutcome;
     use humibird_providers::Usage;
 
     /// A provider that answers with nothing: these tests are about what a request
@@ -636,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_turn_keeps_its_message_and_nothing_else() {
+    fn a_stopped_turn_without_tool_steps_keeps_its_user_message() {
         let directory = tempfile::tempdir().expect("temp dir");
         let (mut conversation, _session) = conversation(&directory);
 
@@ -648,6 +686,59 @@ mod tests {
             [(Role::User, "look"), (Role::User, "again")],
             "the turn that never answered is one message, live and after a restart"
         );
+    }
+
+    #[test]
+    fn a_follow_up_replays_the_interrupted_tool_exchange() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let (mut conversation, session) = conversation(&directory);
+        turn(&mut conversation, "look");
+        let (profile, store) = store(&directory);
+        let message = store.messages(&session.id).expect("messages").remove(0);
+        for (id, name, status, result) in [
+            ("first", "read_file", ToolCallStatus::Done, "found it"),
+            ("second", "ask_user", ToolCallStatus::Incomplete, ""),
+        ] {
+            store
+                .append_tool_call(
+                    &session.id,
+                    humibird_store::ToolCallRecord {
+                        id: id.to_owned(),
+                        message_id: message.id.clone(),
+                        name: name.to_owned(),
+                        arguments: "{}".to_owned(),
+                        status,
+                        result: result.to_owned(),
+                    },
+                )
+                .expect("recorded step");
+        }
+
+        let mut reopened = empty(&profile, &store);
+        reopened.open(&session);
+        let live = turn(&mut conversation, "continue");
+        let restored = turn(&mut reopened, "continue");
+        let messages = &live.request.messages;
+        assert_eq!(messages, &restored.request.messages);
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[1].content, "look");
+        let calls = &messages[2].tool_calls;
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            messages[3].tool_call_id.as_deref(),
+            Some(calls[0].id.as_str())
+        );
+        assert_eq!(messages[3].content, "found it");
+        assert_eq!(
+            messages[4].tool_call_id.as_deref(),
+            Some(calls[1].id.as_str())
+        );
+        assert!(messages[4].content.contains("Execution is unconfirmed"));
+        assert_eq!(messages[5].content, "continue");
+
+        conversation.finish_turn(&said("continued"));
+        let next = turn(&mut conversation, "one more");
+        assert_eq!(&next.request.messages[..messages.len()], messages);
     }
 
     #[test]
@@ -848,28 +939,5 @@ mod tests {
         conversation.submit("look", &[]);
         assert!(conversation.start_turn(HashSet::new()).is_none());
         assert_eq!(conversation.last_turn_seq(), None);
-    }
-
-    #[test]
-    fn a_call_is_recorded_with_the_reply() {
-        let directory = tempfile::tempdir().expect("temp dir");
-        let (mut conversation, session) = conversation(&directory);
-        turn(&mut conversation, "look");
-        conversation.finish_turn(&TurnOutcome::Done {
-            reply: "wrote it".to_owned(),
-            usage: None,
-            calls: vec![RecordedCall {
-                id: "call_1".to_owned(),
-                name: "write_file".to_owned(),
-                arguments: "{\"path\":\"a.md\"}".to_owned(),
-                failed: false,
-                result: "ok".to_owned(),
-            }],
-        });
-
-        let (_, store) = store(&directory);
-        let calls = store.tool_calls(&session.id).expect("the calls");
-        assert_eq!(calls.len(), 1, "{calls:?}");
-        assert_eq!(calls[0].name, "write_file");
     }
 }

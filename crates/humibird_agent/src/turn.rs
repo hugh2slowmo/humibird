@@ -16,13 +16,13 @@ use futures::channel::oneshot;
 use futures::future::{Either, LocalBoxFuture};
 use humibird_providers::ToolCall;
 use humibird_providers::{Message, Provider, Request, StreamEvent, Usage, context_exceeded};
-use humibird_store::Store;
+use humibird_store::{Store, ToolCallRecord, ToolCallStatus};
 use humibird_tools::{DELEGATION_CANCELLED, Delegation, Question, Tool};
 
 use crate::{Answer, Decision, StepState, ToolStep};
 
 /// How many tool rounds one turn may take before it is stopped.
-pub const MAX_TOOL_ROUNDS: usize = 8;
+pub const MAX_TOOL_ROUNDS: usize = 128;
 
 /// How long a round may go without a single event before it is treated as a
 /// stalled connection. Reasoning deltas count, so a thinking model keeps this
@@ -66,7 +66,7 @@ pub enum AgentEvent {
     },
     /// The call hands a task to a subagent. The window runs the second
     /// conversation and answers with its final text; dropping `respond` reads as a
-    /// cancellation. `call` is the model's id for the call, so the window can keep
+    /// cancellation. `call` identifies the recorded step, so the window can keep
     /// the subagent's own record and find it again.
     Delegate {
         index: usize,
@@ -133,8 +133,7 @@ impl TurnOutcome {
     }
 }
 
-/// A call that ran, with what came back, kept for the transcript the window
-/// writes.
+/// A completed call and its result, as returned in a successful turn outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedCall {
     pub id: String,
@@ -163,6 +162,7 @@ pub struct TurnRun {
 pub(crate) struct SessionWrites {
     pub(crate) store: Store,
     pub(crate) session: String,
+    pub(crate) user_message_id: Option<String>,
     pub(crate) needs_title: bool,
 }
 
@@ -280,7 +280,7 @@ impl TurnRun {
             }
 
             if !finished {
-                return TurnOutcome::failed("the reply ended before it finished; nothing was kept");
+                return TurnOutcome::failed("the reply ended before it finished");
             }
             if asked.is_empty() {
                 return TurnOutcome::Done {
@@ -292,7 +292,19 @@ impl TurnRun {
 
             conversation.push(Message::tool_calls(asked.clone()));
             for call in asked {
+                self.record_call(steps, &call, ToolCallStatus::Incomplete, "");
                 let (failed, result) = self.handle_call(&call, steps, host, background).await;
+                let status = if failed {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Done
+                };
+                self.record_call(steps, &call, status, &result);
+                host.event(AgentEvent::StepDone {
+                    index: steps,
+                    failed,
+                    result: result.clone(),
+                });
                 steps += 1;
                 conversation.push(Message::tool_result(call.id.clone(), result.clone()));
                 calls.push(RecordedCall {
@@ -320,8 +332,35 @@ impl TurnRun {
         TurnOutcome::failed("the model kept asking for tools; stopped to avoid a loop")
     }
 
-    /// Names the thread when it still needs a name. Everything else the turn did is
-    /// written by the conversation when the window tells it the outcome.
+    /// An ID scoped to the saved turn and step. Provider IDs are only used to
+    /// pair calls and results in requests.
+    fn step_id(&self, index: usize) -> Option<String> {
+        let id = self.session.as_ref()?.user_message_id.as_ref()?;
+        Some(stored_step_id(id, index))
+    }
+
+    /// Saves a step before dispatch and saves its result before the next await.
+    fn record_call(&self, index: usize, call: &ToolCall, status: ToolCallStatus, result: &str) {
+        let Some(writes) = &self.session else {
+            return;
+        };
+        let Some(message_id) = &writes.user_message_id else {
+            return;
+        };
+        let record = ToolCallRecord {
+            id: stored_step_id(message_id, index),
+            message_id: message_id.clone(),
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            result: result.to_owned(),
+            status,
+        };
+        if let Err(error) = writes.store.append_tool_call(&writes.session, record) {
+            log::warn!("could not record the {} call: {error:#}", call.name);
+        }
+    }
+
+    /// Names the thread when it still needs a name.
     async fn record(&self, outcome: &TurnOutcome) {
         let TurnOutcome::Done { reply, .. } = outcome else {
             return;
@@ -402,23 +441,11 @@ impl TurnRun {
         });
 
         if asks_user {
-            let (failed, result) = self.ask(call, index, host).await;
-            host.event(AgentEvent::StepDone {
-                index,
-                failed,
-                result: result.clone(),
-            });
-            return (failed, result);
+            return self.ask(call, index, host).await;
         }
 
         if self.delegates(&call.name) {
-            let (failed, result) = self.delegate(call, index, host).await;
-            host.event(AgentEvent::StepDone {
-                index,
-                failed,
-                result: result.clone(),
-            });
-            return (failed, result);
+            return self.delegate(call, index, host).await;
         }
 
         if needs_approval {
@@ -438,13 +465,7 @@ impl TurnRun {
             match decision {
                 Decision::Deny => {
                     log::info!("the person denied {}", call.name);
-                    let denied = "error: the user denied this call".to_owned();
-                    host.event(AgentEvent::StepDone {
-                        index,
-                        failed: true,
-                        result: denied.clone(),
-                    });
-                    return (true, denied);
+                    return (true, "error: the user denied this call".to_owned());
                 }
                 Decision::Always => {
                     self.approved.insert(key);
@@ -453,13 +474,7 @@ impl TurnRun {
             }
         }
 
-        let (failed, result) = self.run_tool(call, background).await;
-        host.event(AgentEvent::StepDone {
-            index,
-            failed,
-            result: result.clone(),
-        });
-        (failed, result)
+        self.run_tool(call, background).await
     }
 
     /// Asks the person what the call should answer with. A question the card
@@ -498,7 +513,7 @@ impl TurnRun {
         let (respond, answer) = oneshot::channel();
         host.event(AgentEvent::Delegate {
             index,
-            call: call.id.clone(),
+            call: self.step_id(index).unwrap_or_else(|| call.id.clone()),
             delegation,
             respond,
         });
@@ -546,6 +561,10 @@ impl TurnRun {
             .find(|tool| tool.name() == name)
             .map(|tool| tool.as_ref())
     }
+}
+
+fn stored_step_id(message_id: &str, index: usize) -> String {
+    format!("{message_id}:{index}")
 }
 
 /// Runs one call and returns whether it failed plus what the model reads.
@@ -1342,7 +1361,7 @@ mod tests {
 
         assert_eq!(
             outcome,
-            TurnOutcome::failed("the reply ended before it finished; nothing was kept")
+            TurnOutcome::failed("the reply ended before it finished")
         );
     }
 
