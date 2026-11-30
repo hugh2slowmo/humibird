@@ -159,8 +159,8 @@ fn describe_memory(inputs: &PromptInputs<'_>) -> Option<String> {
     );
     if inputs.tools.contains(&"memory") {
         section.push_str(
-            "Change them with the `memory` tool, addressing entries by the number shown. The \
-             lists below were read when this session started, so a change you make now applies \
+            "Change them with the `memory` tool, using the entry number and original text to edit or remove an entry. \
+             The lists below were read when this session started, so a change you make now applies \
              from the next session.\n\n",
         );
     } else {

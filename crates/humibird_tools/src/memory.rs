@@ -33,6 +33,8 @@ struct MemoryInput {
     index: Option<u32>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    expected_text: Option<String>,
 }
 
 impl Tool for MemoryTool {
@@ -58,10 +60,12 @@ impl Tool for MemoryTool {
     }
 
     fn description(&self) -> &str {
-        "Add, update, or remove one entry of what you remember. `target: user` is \
+        "List, add, update, or remove one entry of what you remember. `target: user` is \
          what you know about the user; `target: agent` is your own notes. Entries \
          are numbered from one, as shown in your instructions, and this tool \
-         returns the updated list. Changes take effect in the next session: the \
+         returns the updated list. For patch or remove, provide the exact original \
+         entry text in expected_text. Use list to refresh entries after a conflict. \
+         Changes take effect in the next session: the \
          current conversation keeps the snapshot it started with."
     }
 
@@ -71,7 +75,7 @@ impl Tool for MemoryTool {
             "properties": {
                 "operation": {
                     "type": "string",
-                    "enum": ["add", "patch", "remove"]
+                    "enum": ["list", "add", "patch", "remove"]
                 },
                 "target": {
                     "type": "string",
@@ -81,6 +85,10 @@ impl Tool for MemoryTool {
                 "index": {
                     "type": "integer",
                     "description": "Entry number, 1-based as shown in the list. Required for `patch` and `remove`."
+                },
+                "expected_text": {
+                    "type": "string",
+                    "description": "Exact current entry text without its number. Required for patch and remove."
                 },
                 "text": {
                     "type": "string",
@@ -103,47 +111,15 @@ impl Tool for MemoryTool {
             }
         };
         let path = self.path(file);
-        let mut memory = Memory::load(&path).map_err(|error| format!("{error:#}"))?;
-
-        let summary = match input.operation.as_str() {
-            "add" => {
-                let text = input
-                    .text
-                    .as_deref()
-                    .ok_or_else(|| "`add` needs `text`".to_owned())?;
-                let index = memory.add(text, file).map_err(|error| error.to_string())?;
-                format!("added entry {} to {}", index + 1, file.file_name())
-            }
-            "patch" => {
-                let index = checked_index(&input)?;
-                let text = input
-                    .text
-                    .as_deref()
-                    .ok_or_else(|| "`patch` needs `text`".to_owned())?;
-                memory
-                    .patch(index, text, file)
-                    .map_err(|error| error.to_string())?;
-                format!("updated entry {} in {}", index + 1, file.file_name())
-            }
-            "remove" => {
-                let index = checked_index(&input)?;
-                let removed = memory.remove(index).map_err(|error| error.to_string())?;
-                format!(
-                    "removed entry {} from {}: {removed}",
-                    index + 1,
-                    file.file_name()
-                )
-            }
-            other => {
-                return Err(format!(
-                    "operation must be `add`, `patch` or `remove`, not {other:?}"
-                ));
-            }
+        let (summary, memory) = if input.operation == "list" {
+            (
+                "Current entries".to_owned(),
+                Memory::load(&path).map_err(|error| format!("{error:#}"))?,
+            )
+        } else {
+            Memory::edit(&path, |memory| Self::mutate(memory, file, &input))
+                .map_err(|error| format!("{error:#}"))?
         };
-
-        memory
-            .save(&path)
-            .map_err(|error| format!("could not save the memory: {error:#}"))?;
 
         let list = if memory.is_empty() {
             "(empty)".to_owned()
@@ -158,14 +134,68 @@ impl Tool for MemoryTool {
     }
 }
 
-fn checked_index(input: &MemoryInput) -> Result<usize, String> {
+impl MemoryTool {
+    fn mutate(
+        memory: &mut Memory,
+        file: MemoryFile,
+        input: &MemoryInput,
+    ) -> anyhow::Result<String> {
+        match input.operation.as_str() {
+            "add" => {
+                let text = input
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("`add` needs `text`"))?;
+                let index = memory.add(text, file)?;
+                Ok(format!("added entry {} to {}", index + 1, file.file_name()))
+            }
+            "patch" => {
+                let index = checked_index(memory, input)?;
+                let text = input
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("`patch` needs `text`"))?;
+                memory.patch(index, text, file)?;
+                Ok(format!(
+                    "updated entry {} in {}",
+                    index + 1,
+                    file.file_name()
+                ))
+            }
+            "remove" => {
+                let index = checked_index(memory, input)?;
+                let removed = memory.remove(index)?;
+                Ok(format!(
+                    "removed entry {} from {}: {removed}",
+                    index + 1,
+                    file.file_name()
+                ))
+            }
+            other => anyhow::bail!(
+                "operation must be `add`, `patch`, `remove`, or `list`, got {other:?}"
+            ),
+        }
+    }
+}
+
+fn checked_index(memory: &Memory, input: &MemoryInput) -> anyhow::Result<usize> {
     let index = input
         .index
-        .ok_or_else(|| format!("`{}` needs `index`", input.operation))?;
-    if index == 0 {
-        return Err("entry numbers start at 1".to_owned());
-    }
-    Ok(index as usize - 1)
+        .ok_or_else(|| anyhow::anyhow!("`{}` needs `index`", input.operation))?;
+    anyhow::ensure!(index > 0, "entry numbers start at 1");
+    let expected = input
+        .expected_text
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("`{}` needs `expected_text`", input.operation))?;
+    let offset = index as usize - 1;
+    anyhow::ensure!(
+        memory
+            .entries()
+            .get(offset)
+            .is_some_and(|entry| entry == expected),
+        "memory entry {index} changed or was removed. Use list to read the current entries before retrying."
+    );
+    Ok(offset)
 }
 
 #[cfg(test)]
@@ -219,7 +249,7 @@ mod tests {
 
         let patched = run(
             &tool,
-            json!({"operation": "patch", "target": "agent", "index": 2, "text": "SECOND"}),
+            json!({"operation": "patch", "target": "agent", "index": 2, "expected_text": "second", "text": "SECOND"}),
         )
         .expect("patch");
         assert!(patched.contains("updated entry 2"), "{patched}");
@@ -227,12 +257,52 @@ mod tests {
 
         let removed = run(
             &tool,
-            json!({"operation": "remove", "target": "agent", "index": 1}),
+            json!({"operation": "remove", "target": "agent", "index": 1, "expected_text": "first"}),
         )
         .expect("remove");
         assert!(removed.contains("removed entry 1"), "{removed}");
         assert!(removed.contains(": first"), "{removed}");
         assert!(removed.contains("1. SECOND"), "{removed}");
+    }
+
+    #[test]
+    fn a_stale_number_cannot_edit_or_remove_a_different_entry() {
+        let (_directory, tool) = memory_tool();
+        std::fs::create_dir_all(tool.paths.user.parent().unwrap()).unwrap();
+        std::fs::write(&tool.paths.user, "first\n§\nsecond\n§\nthird\n").unwrap();
+        run(
+            &tool,
+            json!({"operation": "remove", "target": "user", "index": 1, "expected_text": "first"}),
+        )
+        .unwrap();
+
+        for operation in ["patch", "remove"] {
+            let error = run(&tool, json!({"operation": operation, "target": "user", "index": 2, "expected_text": "second", "text": "replacement"})).unwrap_err();
+            assert!(error.contains("memory entry 2 changed"), "{error}");
+        }
+        let listing = run(&tool, json!({"operation": "list", "target": "user"})).unwrap();
+        assert!(listing.contains("1. second\n2. third"), "{listing}");
+    }
+
+    #[test]
+    fn concurrent_adds_from_separate_tools_are_all_saved() {
+        let (_directory, tool) = memory_tool();
+        let count = 12;
+        let barrier = std::sync::Barrier::new(count);
+        std::thread::scope(|scope| {
+            for index in 0..count {
+                let writer = MemoryTool::new(tool.paths.clone());
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    run(&writer, json!({"operation": "add", "target": "user", "text": format!("note {index}")})).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            Memory::load(&tool.paths.user).unwrap().entries().len(),
+            count
+        );
     }
 
     #[test]
@@ -296,8 +366,8 @@ mod tests {
                 "start at 1",
             ),
             (
-                json!({"operation": "remove", "target": "user", "index": 3}),
-                "there is no entry 3",
+                json!({"operation": "remove", "target": "user", "index": 3, "expected_text": "missing"}),
+                "memory entry 3 changed",
             ),
         ];
 

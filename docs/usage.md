@@ -249,8 +249,9 @@ Two Markdown files per profile:
 
 Entries are separated by a line containing only `§`, and the budget keeps the
 snapshot from growing without bound. The agent edits them through the `memory`
-tool (`add`, `patch`, `remove`); you can edit them by hand, and deleting a line is
-always allowed. `SOUL.md` in the profile directory is optional standing
+tool (`list`, `add`, `patch`, `remove`). Updates and removals check the original
+entry text so an outdated entry number cannot change a different note. You can
+also edit the files by hand. `SOUL.md` in the profile directory is optional standing
 instructions.
 
 Memory is **frozen when a thread starts**: mid-session writes go to disk but not

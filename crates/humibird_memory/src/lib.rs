@@ -11,6 +11,7 @@
 //! is why the user can always open the file and delete a line.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::Context as _;
 
@@ -20,6 +21,8 @@ pub const USER_BUDGET: usize = 1_375;
 pub const AGENT_BUDGET: usize = 2_200;
 /// A line containing only this separates two entries.
 pub const DELIMITER: &str = "§";
+
+static MEMORY_EDITS: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryFile {
@@ -127,6 +130,23 @@ impl Memory {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
         }
+    }
+
+    /// Serializes the load, validation and atomic replacement across app writers.
+    pub fn edit<T>(
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<(T, Self)> {
+        let _guard = MEMORY_EDITS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("memory edit lock is unavailable"))?;
+        let original = Self::load(path)?;
+        let mut memory = original.clone();
+        let result = change(&mut memory)?;
+        if memory != original {
+            memory.save(path).context("could not save the memory")?;
+        }
+        Ok((result, memory))
     }
 
     /// Writes the memory back, creating the directory. The replacement is

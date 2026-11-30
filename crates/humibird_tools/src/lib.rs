@@ -370,7 +370,7 @@ mod tests {
         assert!(!tools[0].needs_approval());
         assert_eq!(
             tools[0].parameters()["properties"]["operation"]["enum"],
-            serde_json::json!(["add", "patch", "remove"])
+            serde_json::json!(["list", "add", "patch", "remove"])
         );
     }
 
