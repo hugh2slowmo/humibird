@@ -3242,6 +3242,7 @@ dependencies = [
  "humibird_store",
  "humibird_tools",
  "log",
+ "serde",
  "serde_json",
  "tempfile",
 ]
