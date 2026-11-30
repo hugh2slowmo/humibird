@@ -85,6 +85,9 @@ pub struct Config {
     /// Optional budget for tool batches per turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tool_rounds: Option<NonZeroUsize>,
+    /// Defaults to enabled when omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_memory: Option<bool>,
     pub provider: ProviderConfig,
     /// Endpoint and model overrides per provider id, written as
     /// `[providers.<id>]`. They belong to the provider, not to the profile's current

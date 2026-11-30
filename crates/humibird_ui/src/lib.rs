@@ -70,6 +70,7 @@ pub use assets::Assets;
 mod assets;
 mod composer;
 mod markdown_style;
+mod memory_review;
 mod palette;
 mod settings_window;
 mod sidebar;
@@ -393,6 +394,7 @@ pub struct HumibirdRoot {
     /// The turn that is running, if any. Dropping the task cancels it, which is
     /// what the stop button does.
     turn: Option<gpui::Task<()>>,
+    preference_review: Option<gpui::Task<()>>,
     /// The tasks the turns delegated, with what each subagent has done. Dropping
     /// their tasks is what makes a stop cancel the whole subtree.
     subagents: Vec<Subagent>,
@@ -661,6 +663,7 @@ impl HumibirdRoot {
             model_menu_focus: cx.focus_handle(),
             workspace_notice,
             turn: None,
+            preference_review: None,
             subagents,
             compaction,
             queued: Vec::new(),
@@ -698,6 +701,7 @@ impl HumibirdRoot {
             _session_search_subscription,
         };
         root.start_context_servers(cx);
+        root.schedule_preference_review(cx);
         root
     }
 
@@ -725,6 +729,7 @@ impl HumibirdRoot {
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         let focus = self.composer_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        self.schedule_preference_review(cx);
         cx.notify();
     }
 
@@ -855,6 +860,7 @@ impl HumibirdRoot {
         self.scroll_handle.scroll_to_bottom();
         let focus = self.composer_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        self.schedule_preference_review(cx);
         cx.notify();
     }
 
@@ -1063,6 +1069,7 @@ impl HumibirdRoot {
         // The window may have changed on its own (the settings form saved one),
         // so this is applied even when the provider and model did not.
         self.apply_context_window(cx);
+        self.schedule_preference_review(cx);
         cx.notify();
     }
 
@@ -1189,6 +1196,7 @@ impl HumibirdRoot {
         if let Some(session) = self.ensure_session(cx) {
             self.conversation.attach_session(session);
         }
+        self.preference_review = None;
         // The message reaches the store before anything can fail, and before the
         // turn is built: a summary that goes first must still count this turn among
         // the recent ones.
@@ -1241,9 +1249,13 @@ impl HumibirdRoot {
             let cx = host.cx;
 
             this.update(cx, |root, cx| {
-                root.conversation.finish_turn(&outcome);
+                root.conversation.finish_turn_with_memory_review(
+                    &outcome,
+                    root.config.automatic_memory.unwrap_or(true),
+                );
                 root.settle_turn(turn_index, &outcome, cx);
                 root.refresh_sessions(cx);
+                root.schedule_preference_review(cx);
             })
             .ok();
         });
@@ -1294,6 +1306,7 @@ impl HumibirdRoot {
         }
         cx.notify();
         self.send_queued_next(cx);
+        self.schedule_preference_review(cx);
     }
 
     /// Asks the platform for a directory and, if the profile accepts it, starts a
@@ -5393,6 +5406,109 @@ mod tests {
             assert_eq!(steps.len(), 2);
             assert!(steps.iter().all(|step| step.result.contains("checkpoint")));
         });
+    }
+
+    #[gpui::test]
+    fn an_idle_review_updates_preferences_for_the_next_thread(app: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::at(directory.path().join("profile"));
+        let path = MemoryPaths::in_profile(profile.root()).user;
+        humibird_memory::Memory::parse("Keep answers short.")
+            .save(&path)
+            .unwrap();
+        let (provider, requests) = scripted(
+            vec![
+                vec![text("Understood."), finished()],
+                vec![text("My preferences"), finished()],
+                vec![
+                    text(
+                        r#"{"changes":[{"evidence":"以后默认解释原因","previous":"Keep answers short.","text":"Explain the reason by default."}]}"#,
+                    ),
+                    finished(),
+                ],
+            ],
+            vec![],
+        );
+        let (window, mut cx) = open_window_with(app, Some(profile), Ok(provider));
+        let root = window.root(&mut cx).unwrap();
+        send(&mut cx, &root, "以后默认解释原因。");
+        assert!(root.read_with(&cx, |root, _| matches!(
+            root.turns[0].state,
+            TurnState::Done
+        )));
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Keep answers short.\n"
+        );
+
+        cx.executor().advance_clock(memory_review::IDLE_DELAY);
+        cx.run_until_parked();
+
+        assert_eq!(requests.lock().unwrap().len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Explain the reason by default.\n"
+        );
+        root.update_in(&mut cx, |root, window, cx| {
+            assert!(
+                root.store
+                    .as_ref()
+                    .unwrap()
+                    .next_preference_review()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                root.conversation
+                    .system_prompt()
+                    .contains("Keep answers short.")
+            );
+            root.new_thread(window, cx);
+            assert!(
+                root.conversation
+                    .system_prompt()
+                    .contains("Explain the reason by default.")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn startup_finishes_a_staged_review_without_rewriting_it_again(app: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::at(directory.path().join("profile"));
+        let path = MemoryPaths::in_profile(profile.root()).user;
+        let db_path = profile.database_path();
+        let store = Store::open(&db_path).unwrap();
+        let session = store
+            .create_session("/work", Some("deepseek"), Some(DEFAULT_MODEL))
+            .unwrap();
+        let user = store
+            .append_message(&session.id, Role::User, "Always answer briefly.")
+            .unwrap();
+        store
+            .append_reply_for_memory_review(&session.id, "Understood.", user.seq)
+            .unwrap();
+        let job = store.next_preference_review().unwrap().unwrap();
+        let applied = "Keep answers short.\n";
+        store
+            .stage_preference_review(
+                job.id,
+                serde_json::json!({"before": "", "after": applied}).to_string(),
+            )
+            .unwrap();
+        humibird_memory::Memory::parse(applied).save(&path).unwrap();
+        drop(store);
+
+        let (provider, requests) = scripted(vec![], vec![]);
+        let (_window, cx) = open_window_with(app, Some(profile), Ok(provider));
+        cx.run_until_parked();
+        cx.executor().advance_clock(memory_review::IDLE_DELAY);
+        cx.run_until_parked();
+        let store = Store::open(&db_path).unwrap();
+        assert!(store.next_preference_review().unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), applied);
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     /// A provider that answers from a script, one response per request. Once

@@ -258,6 +258,14 @@ Memory is **frozen when a thread starts**: mid-session writes go to disk but not
 into the request, because rewriting the prefix of a cached conversation is what
 makes agent apps expensive. Start a new thread to have it take effect.
 
+After a completed turn, humibird uses the configured chat provider to extract
+explicitly stated long-term preferences from the user message. It runs in the
+background after 30 seconds of inactivity. Pending work resumes on the next
+launch. The review sends the turn's text and existing `USER.md` entries to the
+chat provider. Pending requests stay with the provider ID they were queued for
+and are discarded if the profile now uses a different provider. Set
+`automatic_memory = false` in the profile's `config.toml` to disable it.
+
 ## Skills
 
 A skill is a written procedure the model loads when a task calls for it: a

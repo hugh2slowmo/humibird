@@ -47,6 +47,17 @@ pub struct PreferenceUpdate {
     after: String,
 }
 
+#[derive(Debug)]
+pub struct PreferenceConflict;
+
+impl std::fmt::Display for PreferenceConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("user memory changed after extraction")
+    }
+}
+
+impl std::error::Error for PreferenceConflict {}
+
 impl PreferenceUpdate {
     /// Returns whether the file changed. A completed update can be safely replayed.
     pub fn apply(&self, path: &Path) -> anyhow::Result<bool> {
@@ -56,7 +67,9 @@ impl PreferenceUpdate {
             if *current == after {
                 return Ok(false);
             }
-            ensure!(*current == before, "user memory changed after extraction");
+            if *current != before {
+                return Err(PreferenceConflict.into());
+            }
             *current = after;
             Ok(true)
         })?;

@@ -26,7 +26,7 @@ mod turn;
 
 pub use history::{AUTO_COMPACT_AT, COMPACTION_PROMPT, CompactionRun, THREAD_TITLE_PROMPT};
 pub use mcp::McpServers;
-pub use preferences::{PreferenceUpdate, preference_update};
+pub use preferences::{PreferenceConflict, PreferenceUpdate, preference_update};
 pub use turn::{
     AgentEvent, Background, PROVIDER_IDLE_TIMEOUT, RecordedCall, TurnHost, TurnOutcome, TurnRun,
     summarize_arguments,

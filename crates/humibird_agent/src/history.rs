@@ -198,6 +198,10 @@ impl Conversation {
     /// Appends a completed reply to the model transcript and the store. The
     /// turn saves tool steps as they happen, independently of the reply.
     pub fn finish_turn(&mut self, outcome: &TurnOutcome) {
+        self.finish_turn_with_memory_review(outcome, false);
+    }
+
+    pub fn finish_turn_with_memory_review(&mut self, outcome: &TurnOutcome, review: bool) {
         if let TurnOutcome::Failed {
             context_exceeded: true,
             ..
@@ -231,7 +235,11 @@ impl Conversation {
         let (Some(store), Some(session)) = (&self.store, &self.session) else {
             return;
         };
-        let message = match store.append_message(session, StoredRole::Assistant, reply) {
+        let saved = match turn_seq.filter(|_| review) {
+            Some(seq) => store.append_reply_for_memory_review(session, reply, seq),
+            None => store.append_message(session, StoredRole::Assistant, reply),
+        };
+        let message = match saved {
             Ok(message) => message,
             Err(error) => {
                 log::warn!("could not append the reply: {error:#}");
