@@ -16,7 +16,9 @@ use futures::executor::block_on;
 use sqlez::domain::Domain;
 use sqlez::thread_safe_connection::ThreadSafeConnection;
 
+mod preference_reviews;
 mod search;
+pub use preference_reviews::PreferenceReview;
 pub use search::{PassageMessage, SearchHit, SearchScope, SessionPassage};
 
 /// Migrations run in order and are never rewritten once shipped; `sqlez` refuses
@@ -150,6 +152,14 @@ WHEN OLD.role IN ('user', 'assistant')
 BEGIN
     DELETE FROM message_search WHERE message_id = OLD.id;
 END;
+"#,
+    r#"
+CREATE TABLE preference_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    provider TEXT,
+    update_json TEXT
+);
 "#,
 ];
 
@@ -472,6 +482,28 @@ impl Store {
         content: &str,
         attachments: &str,
     ) -> Result<Message> {
+        self.append_message_record(session_id, role, content, attachments, None)
+    }
+
+    /// Persists a reply and its review job together, so a restart cannot lose
+    /// the job for a completed turn.
+    pub fn append_reply_for_memory_review(
+        &self,
+        session_id: &str,
+        content: &str,
+        user_seq: i64,
+    ) -> Result<Message> {
+        self.append_message_record(session_id, Role::Assistant, content, "[]", Some(user_seq))
+    }
+
+    fn append_message_record(
+        &self,
+        session_id: &str,
+        role: Role,
+        content: &str,
+        attachments: &str,
+        review_user_seq: Option<i64>,
+    ) -> Result<Message> {
         let message = Message {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: session_id.to_owned(),
@@ -507,6 +539,16 @@ impl Store {
                 connection.exec_bound::<(&str, i64)>(
                     "UPDATE sessions SET updated_at = ? WHERE id = ?",
                 )?((pending.session_id.as_str(), pending.created_at))?;
+
+                if let Some(user_seq) = review_user_seq {
+                    connection.exec_bound::<(&str, i64)>(
+                        "INSERT INTO preference_reviews (message_id, provider)
+                         SELECT m.id, s.provider FROM messages m JOIN sessions s ON s.id = m.session_id
+                         WHERE m.session_id = ? AND m.seq = ? AND m.role = 'user'
+                           AND s.parent_session_id IS NULL
+                         ON CONFLICT(message_id) DO NOTHING",
+                    )?((pending.session_id.as_str(), user_seq))?;
+                }
 
                 Ok(seq)
             })
